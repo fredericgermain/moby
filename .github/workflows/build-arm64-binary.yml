@@ -16,8 +16,10 @@ on:
       - 'ci-arm64-binary'
       - 'killpatch-*'
 
+# contents: write for the Release step only (release assets do not expire,
+# Actions artifacts do).
 permissions:
-  contents: read
+  contents: write
 
 env:
   DESTDIR: ./build
@@ -59,3 +61,18 @@ jobs:
           path: ${{ env.DESTDIR }}/**
           if-no-files-found: error
           retention-days: 7
+      -
+        name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d=$(dirname "$(find ${{ env.DESTDIR }} -type f -name dockerd | head -n 1)")
+          mkdir out && cp "$d/dockerd" "$d/docker-proxy" out/
+          (cd out && sha256sum dockerd docker-proxy | tee SHA256SUMS)
+          tag="dockerd-killpatch-${VERSION%-killpatch}-$(date -u +%Y%m%d)"
+          gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$tag" out/dockerd out/docker-proxy out/SHA256SUMS \
+            --target "${{ github.sha }}" \
+            --title "dockerd ${VERSION} (linux/arm64)" \
+            --notes "dockerd and docker-proxy built from ${{ github.ref_name }} (${{ github.sha }}) by run ${{ github.run_id }}: v${VERSION%-killpatch} plus the kill-signal restart-policy patch (moby/moby#53415). Install the two together. Checksums in SHA256SUMS."
