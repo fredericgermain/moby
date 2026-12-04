@@ -12,6 +12,7 @@ import (
 	"github.com/moby/moby/v2/daemon/container"
 	"github.com/moby/moby/v2/daemon/events"
 	libcontainerdtypes "github.com/moby/moby/v2/daemon/internal/libcontainerd/types"
+	"github.com/moby/moby/v2/daemon/server/backend"
 	"gotest.tools/v3/assert"
 )
 
@@ -84,7 +85,7 @@ func TestKillWithSignalDoesNotMarkManuallyStoppedForNonStopSignal(t *testing.T) 
 				EventsService: events.New(),
 			}
 
-			err := daemon.killWithSignal(t.Context(), ctr, syscall.SIGHUP)
+			err := daemon.killWithSignal(t.Context(), ctr, syscall.SIGHUP, false)
 			assert.NilError(t, err)
 			assert.Equal(t, ctr.HasBeenManuallyStopped, false)
 		})
@@ -125,7 +126,7 @@ func TestKillWithSignalMarksManuallyStoppedForRealStopSignal(t *testing.T) {
 				containersReplica: containersReplica,
 			}
 
-			err = daemon.killWithSignal(t.Context(), ctr, tc.signal)
+			err = daemon.killWithSignal(t.Context(), ctr, tc.signal, false)
 			assert.NilError(t, err)
 			assert.Equal(t, ctr.HasBeenManuallyStopped, true)
 		})
@@ -147,7 +148,7 @@ func TestKillWithSignalWaitsIndefinitelyForDelayedExit(t *testing.T) {
 		shutdown:      true,
 	}
 
-	err := daemon.killWithSignal(t.Context(), ctr, syscall.SIGKILL)
+	err := daemon.killWithSignal(t.Context(), ctr, syscall.SIGKILL, false)
 	assert.NilError(t, err)
 
 	select {
@@ -180,10 +181,38 @@ func TestKillWithSignalDetachesContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(ctx)
 	cancel()
 
-	err := daemon.killWithSignal(ctx, ctr, syscall.SIGKILL)
+	err := daemon.killWithSignal(ctx, ctr, syscall.SIGKILL, false)
 	assert.NilError(t, err)
 
 	killCtx := <-task.killContext
 	assert.NilError(t, killCtx.Err())
 	assert.Equal(t, killCtx.Value(killContextKey{}), contextValue)
+}
+
+func TestContainerStopWithSignalOverrideMarksManuallyStopped(t *testing.T) {
+	task := &contextKillTask{killContext: make(chan context.Context, 1)}
+	ctr := container.NewBaseContainer(t.Name(), t.TempDir())
+	ctr.Config = &containertypes.Config{}
+	ctr.HostConfig = &containertypes.HostConfig{RestartPolicy: containertypes.RestartPolicy{Name: containertypes.RestartPolicyUnlessStopped}}
+	ctr.State.SetRunning(nil, task, time.Now())
+
+	replica, err := container.NewViewDB()
+	assert.NilError(t, err)
+	assert.NilError(t, replica.Save(ctr))
+	d := &Daemon{EventsService: events.New(), containersReplica: replica}
+
+	// Simulate the process exiting after receiving the override signal.
+	go func() {
+		select {
+		case <-task.killContext:
+			ctr.Lock()
+			ctr.State.SetStopped(&container.ExitStatus{})
+			ctr.Unlock()
+		case <-t.Context().Done():
+		}
+	}()
+	timeout := 5
+	err = d.containerStop(t.Context(), ctr, backend.ContainerStopOptions{Signal: "SIGINT", Timeout: &timeout})
+	assert.NilError(t, err)
+	assert.Check(t, ctr.HasBeenManuallyStopped)
 }
