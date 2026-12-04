@@ -55,7 +55,7 @@ func (daemon *Daemon) ContainerKill(ctx context.Context, name, stopSignal string
 		// perform regular Kill (SIGKILL + wait())
 		return daemon.kill(ctx, container)
 	}
-	return daemon.killWithSignal(ctx, container, sig)
+	return daemon.killWithSignal(ctx, container, sig, false)
 }
 
 // killWithSignal sends the container the given signal. This wrapper for the
@@ -63,7 +63,7 @@ func (daemon *Daemon) ContainerKill(ctx context.Context, name, stopSignal string
 // to send the signal. An error is returned if the container is paused
 // or not running, or if there is a problem returned from the
 // underlying kill command.
-func (daemon *Daemon) killWithSignal(ctx context.Context, container *containerpkg.Container, stopSignal syscall.Signal) error {
+func (daemon *Daemon) killWithSignal(ctx context.Context, container *containerpkg.Container, stopSignal syscall.Signal, stopRequested bool) error {
 	ctx = context.WithoutCancel(ctx)
 	log.G(ctx).WithFields(log.Fields{
 		"signal":    int(stopSignal),
@@ -91,13 +91,15 @@ func (daemon *Daemon) killWithSignal(ctx context.Context, container *containerpk
 		isStopSignal = stopSignal == syscall.SIGKILL || stopSignal == container.StopSignal()
 	}
 
+	// An explicit stop may override the configured signal for this request.
+	stopping := stopRequested || isStopSignal
 	var unpause bool
-	if isStopSignal {
+	if stopping {
 		container.ExitOnNext()
 		unpause = container.State.Paused
 	}
 
-	if isStopSignal && !daemon.IsShuttingDown() {
+	if stopping && !daemon.IsShuttingDown() {
 		container.HasBeenManuallyStopped = true
 		if err := container.CheckpointTo(ctx, daemon.containersReplica); err != nil {
 			log.G(ctx).WithFields(log.Fields{
@@ -220,10 +222,10 @@ func (daemon *Daemon) kill(ctx context.Context, container *containerpkg.Containe
 	return nil
 }
 
-// killPossiblyDeadProcess is a wrapper around killSig() suppressing "no such process" error.
+// killPossiblyDeadProcess signals a process as part of stopping or killing the container.
 func (daemon *Daemon) killPossiblyDeadProcess(ctx context.Context, container *containerpkg.Container, sig syscall.Signal) error {
 	ctx = context.WithoutCancel(ctx)
-	err := daemon.killWithSignal(ctx, container, sig)
+	err := daemon.killWithSignal(ctx, container, sig, true)
 	if cerrdefs.IsNotFound(err) {
 		err = errNoSuchProcess{container.State.GetPID(), sig}
 		log.G(ctx).Debug(err)
